@@ -47,8 +47,8 @@ Other Bluetooth earbuds work too, for diagnostics only (connection, Windows batt
 No Visual Studio needed — it builds with the C# compiler that ships with Windows.
 
 ```powershell
-git clone https://github.com/Jentcold/earbud-info.git
-cd earbud-info
+git clone https://github.com/Jentcold/earbud-controller.git
+cd earbud-controller
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
