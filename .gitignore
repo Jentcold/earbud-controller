@@ -1,0 +1,6 @@
+bin/
+*.exe
+# personal, created by the app at runtime
+*.settings.txt
+*.le-addresses.txt
+*.png
