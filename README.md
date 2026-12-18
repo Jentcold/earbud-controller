@@ -1,4 +1,4 @@
-# Earbud Info
+# Earbud Controller
 
 A small Windows tray app for **Philips TAQ2000** true-wireless earbuds. It shows what Windows doesn't (per-bud and case battery, charging state, firmware) and gives you the earbud settings from the phone app — game mode, sound presets, dynamic bass, auto power-off — on your PC, with global keyboard shortcuts.
 
