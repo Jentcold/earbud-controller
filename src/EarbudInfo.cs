@@ -469,7 +469,7 @@ static class Theme {
   public static float S = 1f;   // display scale (1.0 = 100%)
   public static readonly Color Bg = Color.FromArgb(18, 18, 18), Surface = Color.FromArgb(24, 24, 24), Surface2 = Color.FromArgb(40, 40, 40),
     Hover = Color.FromArgb(52, 52, 52), Border = Color.FromArgb(40, 40, 40), Text1 = Color.FromArgb(255, 255, 255),
-    Text2 = Color.FromArgb(179, 179, 179), Text3 = Color.FromArgb(120, 120, 120), Accent = Color.FromArgb(30, 215, 96), AccentHover = Color.FromArgb(59, 228, 119),
+    Text2 = Color.FromArgb(179, 179, 179), Text3 = Color.FromArgb(150, 150, 150), Accent = Color.FromArgb(30, 215, 96), AccentHover = Color.FromArgb(59, 228, 119),
     OnAccent = Color.FromArgb(0, 0, 0), Off = Color.FromArgb(83, 83, 83), Warn = Color.FromArgb(245, 196, 81), Bad = Color.FromArgb(241, 94, 108),
     CloseHover = Color.FromArgb(232, 17, 35);
   public static readonly string IconFont = HasFont("Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
@@ -791,7 +791,7 @@ static class Dwm {
   }
 }
 
-class Hit { public RectangleF R; public Func<Task> Click; public bool Enabled = true; public string Id; }
+class Hit { public RectangleF R; public Func<Task> Click; public bool Enabled = true; public string Id, Name; public bool Tip; }
 
 // A window that draws everything itself at the display's real resolution.
 class PaintedForm : Form {
@@ -808,16 +808,81 @@ class PaintedForm : Form {
     base.OnMouseMove(e);
     var h = HitAt(L(e.Location)); var id = h == null ? null : h.Id;
     Cursor = h != null ? Cursors.Hand : Cursors.Default;
-    if (id != hover) { hover = id; Invalidate(); }
+    if (id != hover) { hover = id; Invalidate(); TipFor(h); }
   }
-  protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (hover != null) { hover = null; Invalidate(); } }
+  protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); TipFor(null); if (hover != null) { hover = null; Invalidate(); } }
   protected override async void OnMouseClick(MouseEventArgs e) {
     base.OnMouseClick(e);
     if (e.Button != MouseButtons.Left) return;
+    TipFor(null); if (focus != null) { focus = null; Invalidate(); }
     var h = HitAt(L(e.Location)); if (h != null && h.Click != null) await h.Click();
   }
   public void PaintTo(Graphics g) { OnPaint(new PaintEventArgs(g, ClientRectangle)); }
-  protected void Add(string id, RectangleF r, bool enabled, Func<Task> click) { hits.Add(new Hit { Id = id, R = r, Enabled = enabled, Click = click }); }
+  protected void Add(string id, RectangleF r, bool enabled, Func<Task> click, string name = null, bool tip = false) { hits.Add(new Hit { Id = id, R = r, Enabled = enabled, Click = click, Name = name, Tip = tip }); }
+
+  // ---- keyboard: Tab / arrows move a green focus ring, Enter or Space presses
+  protected string focus;
+  protected virtual bool CaptureKeys { get { return false; } }
+  protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+    var k = keyData & Keys.KeyCode;
+    if (!CaptureKeys) {
+      if (k == Keys.Tab || k == Keys.Right || k == Keys.Down || k == Keys.Left || k == Keys.Up) {
+        MoveFocus((keyData & Keys.Shift) != 0 || k == Keys.Left || k == Keys.Up ? -1 : 1); return true;
+      }
+      if ((k == Keys.Enter || k == Keys.Space) && focus != null) {
+        var h = hits.FirstOrDefault(x => x.Id == focus);
+        if (h != null) Press(h);
+        return true;
+      }
+    }
+    return base.ProcessCmdKey(ref msg, keyData);
+  }
+  void MoveFocus(int d) {
+    var list = hits.Where(h => h.Enabled && h.Click != null).ToList(); if (list.Count == 0) return;
+    int i = list.FindIndex(h => h.Id == focus);
+    i = i < 0 ? (d > 0 ? 0 : list.Count - 1) : (i + d + list.Count) % list.Count;
+    focus = list[i].Id; Invalidate();
+    try { AccessibilityNotifyClients(AccessibleEvents.Focus, hits.IndexOf(list[i])); } catch { }
+  }
+  protected void DrawFocus(Graphics g) {
+    if (focus == null) return;
+    var h = hits.FirstOrDefault(x => x.Id == focus); if (h == null) return;
+    var r = h.R; r.Inflate(3, 3);
+    using (var p = new Pen(Theme.Accent, 2)) using (var path = Theme.Round(r, Math.Min(r.Height / 2, 12))) g.DrawPath(p, path);
+  }
+
+  // ---- screen readers: every clickable area is exposed as a named button
+  public List<Hit> Hits { get { return hits; } }
+  public string FocusId { get { return focus; } }
+  public async void Press(Hit h) { if (h.Enabled && h.Click != null) await h.Click(); }
+  public Rectangle ScreenRect(RectangleF r) { float S = Theme.S; return RectangleToScreen(new Rectangle((int)(r.X * S), (int)(r.Y * S), (int)(r.Width * S), (int)(r.Height * S))); }
+  protected override AccessibleObject CreateAccessibilityInstance() { return new PaintedAccessible(this); }
+
+  // ---- dark tooltips for icon-only buttons
+  ToolTip tt; Timer tipTimer; Hit tipHit;
+  static Font tipFont;
+  void TipFor(Hit h) {
+    if (tt == null) {
+      if (h == null) return;
+      tipFont = tipFont ?? new Font("Segoe UI", 9f);
+      tt = new ToolTip { OwnerDraw = true, UseAnimation = false, UseFading = false };
+      tt.Popup += (s, e) => { var sz = TextRenderer.MeasureText(tipHit == null ? "" : (tipHit.Name ?? ""), tipFont); e.ToolTipSize = new Size(sz.Width + (int)(18 * Theme.S), sz.Height + (int)(10 * Theme.S)); };
+      tt.Draw += (s, e) => {
+        e.Graphics.Clear(Theme.Surface2);
+        using (var p = new Pen(Theme.Hover)) e.Graphics.DrawRectangle(p, 0, 0, e.Bounds.Width - 1, e.Bounds.Height - 1);
+        TextRenderer.DrawText(e.Graphics, e.ToolTipText, tipFont, e.Bounds, Theme.Text1, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+      };
+      tipTimer = new Timer { Interval = 500 };
+      tipTimer.Tick += (s, e) => {
+        tipTimer.Stop(); if (tipHit == null || !Visible) return;
+        float S = Theme.S;
+        tt.Show(tipHit.Name, this, new Point((int)(tipHit.R.X * S), (int)((tipHit.R.Bottom + 6) * S)), 4000);
+      };
+    }
+    tipTimer.Stop(); tt.Hide(this);
+    tipHit = h != null && h.Tip && !string.IsNullOrEmpty(h.Name) ? h : null;
+    if (tipHit != null) tipTimer.Start();
+  }
   protected static Task Done() { return Task.FromResult(0); }
   protected Graphics Begin(PaintEventArgs e) {
     var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
@@ -828,6 +893,27 @@ class PaintedForm : Form {
   protected ContextMenuStrip DropMenu(IEnumerable<string> items, int? current, Func<int, Task> pick) {
     return DarkMenu.Make(items, current, pick);
   }
+}
+
+class PaintedAccessible : Control.ControlAccessibleObject {
+  readonly PaintedForm f;
+  public PaintedAccessible(PaintedForm form) : base(form) { f = form; }
+  public override int GetChildCount() { return f.Hits.Count; }
+  public override AccessibleObject GetChild(int i) { return i >= 0 && i < f.Hits.Count ? new HitAccessible(f, f.Hits[i], this) : null; }
+  public override AccessibleObject GetFocused() { var h = f.Hits.FirstOrDefault(x => x.Id == f.FocusId); return h == null ? base.GetFocused() : new HitAccessible(f, h, this); }
+}
+class HitAccessible : AccessibleObject {
+  readonly PaintedForm f; readonly Hit h; readonly AccessibleObject parent;
+  public HitAccessible(PaintedForm form, Hit hit, AccessibleObject p) { f = form; h = hit; parent = p; }
+  public override string Name { get { return h.Name ?? h.Id; } set { } }
+  public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+  public override Rectangle Bounds { get { return f.ScreenRect(h.R); } }
+  public override AccessibleObject Parent { get { return parent; } }
+  public override AccessibleStates State {
+    get { var s = AccessibleStates.Focusable; if (!h.Enabled) s |= AccessibleStates.Unavailable; if (h.Id == f.FocusId) s |= AccessibleStates.Focused; return s; }
+  }
+  public override string DefaultAction { get { return "Press"; } }
+  public override void DoDefaultAction() { f.BeginInvoke(new Action(() => f.Press(h))); }
 }
 
 // ---------------- Quick panel ----------------
@@ -875,7 +961,7 @@ class Flyout : PaintedForm {
     var openR = new RectangleF(Wd - 14 - 28, 16, 28, 28);
     if (hover == "open") Theme.Fill(g, openR, 7, Theme.Hover);
     Theme.Icon(g, Theme.IcOpen, 10, Theme.Text2, openR);
-    Add("open", openR, true, () => { HideFly(); openDashboard(); return Done(); });
+    Add("open", openR, true, () => { HideFly(); openDashboard(); return Done(); }, "Open dashboard", true);
 
     // Battery: small rings
     float colW = (Wd - 28) / 3f, ringY = 82;
@@ -889,16 +975,18 @@ class Flyout : PaintedForm {
     }
 
     // Controls: round icon buttons
-    var eqName = c != null && c.Eq.HasValue && c.Eq.Value < Philips.EqNames.Length ? Philips.EqNames[c.Eq.Value] : "Sound";
-    float by = 156;
-    RoundButton(g, "game", 14 + colW * 0 + colW / 2, by, Theme.IcGame, "Game mode", c != null && c.Game == 1, E.CanControl(c != null && c.SupGame && c.Game.HasValue), () => E.ToggleGame());
-    RoundButton(g, "bass", 14 + colW * 1 + colW / 2, by, Theme.IcBass, "Dynamic bass", c != null && c.Bass == 1, E.CanControl(c != null && c.SupBass && c.Bass.HasValue), () => E.ToggleBass());
-    RoundButton(g, "eq", 14 + colW * 2 + colW / 2, by, Theme.IcEq, eqName, false, E.CanControl(c != null && c.SupEq && c.Eq.HasValue),
+    // each button: feature name, and its current value underneath
+    var eqVal = c != null && conn && c.Eq.HasValue && c.Eq.Value < Philips.EqNames.Length ? Philips.EqNames[c.Eq.Value] : "—";
+    Func<int?, string> onOff = v => c == null || !conn || !v.HasValue ? "—" : v == 1 ? "On" : "Off";
+    float by = 150;
+    RoundButton(g, "game", 14 + colW * 0 + colW / 2, by, Theme.IcGame, "Game mode", onOff(c == null ? null : c.Game), c != null && c.Game == 1, E.CanControl(c != null && c.SupGame && c.Game.HasValue), () => E.ToggleGame());
+    RoundButton(g, "bass", 14 + colW * 1 + colW / 2, by, Theme.IcBass, "Dynamic bass", onOff(c == null ? null : c.Bass), c != null && c.Bass == 1, E.CanControl(c != null && c.SupBass && c.Bass.HasValue), () => E.ToggleBass());
+    RoundButton(g, "eq", 14 + colW * 2 + colW / 2, by, Theme.IcEq, "Sound preset", eqVal, false, E.CanControl(c != null && c.SupEq && c.Eq.HasValue),
       () => E.SetEq(((c.Eq ?? 0) + 1) % Philips.EqNames.Length));
 
     // Media: most of the panel
     var m = E.Media;
-    var mc = new RectangleF(10, 206, Wd - 20, Ht - 216);
+    var mc = new RectangleF(10, 218, Wd - 20, Ht - 228);
     Theme.Fill(g, mc, 12, Theme.Surface2);
     var art = new RectangleF(mc.X + 12, mc.Y + 12, 76, 76);
     DrawArt(g, m, art);
@@ -908,6 +996,7 @@ class Flyout : PaintedForm {
     Theme.Text(g, none ? "Start music in any app" : (m.Artist ?? ""), Theme.F(9.5f), Theme.Text2, new RectangleF(tx, art.Y + 34, tw, 20));
     if (!string.IsNullOrEmpty(m.App)) Theme.Text(g, m.App, Theme.F(8.25f, true), Theme.Accent, new RectangleF(tx, art.Y + 56, tw, 16));
     Transport(g, this, m, mc.Bottom - 40, Wd / 2f, 1f);
+    DrawFocus(g);
   }
 
   public static void DrawArt(Graphics g, Media m, RectangleF art) {
@@ -918,33 +1007,38 @@ class Flyout : PaintedForm {
   // Shuffle · previous · play/pause · next · repeat (shared with the dashboard)
   public static void Transport(Graphics g, PaintedForm f, Media m, float y, float mid, float k) {
     var flyHover = f is Flyout ? ((Flyout)f).hover : ((Dashboard)f).HoverId;
-    Action<string, float, float, string, Color, bool, Func<Task>> btn = (id, cx, d, icon, col, primary, click) => {
+    Action<string, float, float, string, Color, bool, Func<Task>, string> btn = (id, cx, d, icon, col, primary, click, name) => {
       var r = new RectangleF(cx - d / 2, y - d / 2, d, d);
       if (primary) Theme.Circle(g, r, flyHover == id ? Theme.AccentHover : Theme.Accent);
       else if (flyHover == id) Theme.Circle(g, r, Theme.Hover);
       Theme.Icon(g, icon, d * (primary ? 0.3f : 0.3f), primary ? Theme.OnAccent : col, new RectangleF(r.X + (icon == Theme.IcPlay ? 1 : 0), r.Y, r.Width, r.Height));
-      if (f is Flyout) ((Flyout)f).AddHit(id, r, click); else ((Dashboard)f).AddHit(id, r, click);
+      if (f is Flyout) ((Flyout)f).AddHit(id, r, click, name); else ((Dashboard)f).AddHit(id, r, click, name);
     };
-    Color shCol = !m.CanShuffle ? Theme.Text3 : m.Shuffle ? Theme.Accent : Theme.Text2;
-    Color rpCol = !m.CanRepeat ? Theme.Text3 : m.Repeat > 0 ? Theme.Accent : Theme.Text2;
-    btn("shuffle", mid - 136 * k, 34 * k, Theme.IcShuffle, shCol, false, () => m.ToggleShuffle());
-    btn("prev", mid - 74 * k, 44 * k, Theme.IcPrev, Theme.Text1, false, () => m.Command(0));
-    btn("play", mid, 56 * k, m.Playing ? Theme.IcPause : Theme.IcPlay, Theme.Text1, true, () => m.Command(1));
-    btn("next", mid + 74 * k, 44 * k, Theme.IcNext, Theme.Text1, false, () => m.Command(2));
-    btn("repeat", mid + 136 * k, 34 * k, m.Repeat == 1 ? Theme.IcRepeatOne : Theme.IcRepeat, rpCol, false, () => m.CycleRepeat());
+    // unavailable (the music app doesn't support it) is clearly dimmer than plain "off"
+    Color shCol = !m.CanShuffle ? Theme.Off : m.Shuffle ? Theme.Accent : Theme.Text2;
+    Color rpCol = !m.CanRepeat ? Theme.Off : m.Repeat > 0 ? Theme.Accent : Theme.Text2;
+    string app = string.IsNullOrEmpty(m.App) ? "this app" : m.App;
+    string shName = !m.CanShuffle ? "Shuffle is not available in " + app : "Shuffle: " + (m.Shuffle ? "on" : "off");
+    string rpName = !m.CanRepeat ? "Repeat is not available in " + app : "Repeat: " + (m.Repeat == 1 ? "this track" : m.Repeat == 2 ? "all" : "off");
+    btn("shuffle", mid - 136 * k, 34 * k, Theme.IcShuffle, shCol, false, () => m.ToggleShuffle(), shName);
+    btn("prev", mid - 74 * k, 44 * k, Theme.IcPrev, Theme.Text1, false, () => m.Command(0), "Previous track");
+    btn("play", mid, 56 * k, m.Playing ? Theme.IcPause : Theme.IcPlay, Theme.Text1, true, () => m.Command(1), m.Playing ? "Pause" : "Play");
+    btn("next", mid + 74 * k, 44 * k, Theme.IcNext, Theme.Text1, false, () => m.Command(2), "Next track");
+    btn("repeat", mid + 136 * k, 34 * k, m.Repeat == 1 ? Theme.IcRepeatOne : Theme.IcRepeat, rpCol, false, () => m.CycleRepeat(), rpName);
     if (m.Shuffle) Theme.Circle(g, new RectangleF(mid - 136 * k - 2, y + 13 * k, 4, 4), Theme.Accent);
     if (m.Repeat > 0) Theme.Circle(g, new RectangleF(mid + 136 * k - 2, y + 13 * k, 4, 4), Theme.Accent);
   }
-  public void AddHit(string id, RectangleF r, Func<Task> click) { Add(id, r, true, click); }
+  public void AddHit(string id, RectangleF r, Func<Task> click, string name = null) { Add(id, r, true, click, name, true); }
 
-  void RoundButton(Graphics g, string id, float cx, float cy, string icon, string label, bool on, bool enabled, Func<Task> click) {
+  void RoundButton(Graphics g, string id, float cx, float cy, string icon, string label, string value, bool on, bool enabled, Func<Task> click) {
     float d = 40; var r = new RectangleF(cx - d / 2, cy - d / 2, d, d);
     Color bg = on ? (hover == id ? Theme.AccentHover : Theme.Accent) : (hover == id ? Theme.Hover : Theme.Surface2);
     if (!enabled) bg = Color.FromArgb(110, bg);
     Theme.Circle(g, r, bg);
     Theme.Icon(g, icon, 12, enabled ? (on ? Theme.OnAccent : Theme.Text1) : Theme.Text3, r);
     Theme.Text(g, label, Theme.F(8.25f), enabled ? Theme.Text1 : Theme.Text3, new RectangleF(cx - 56, cy + d / 2 + 4, 112, 16), StringAlignment.Center);
-    Add(id, r, enabled, click);
+    Theme.Text(g, value, Theme.F(8f), on ? Theme.Accent : Theme.Text2, new RectangleF(cx - 56, cy + d / 2 + 20, 112, 15), StringAlignment.Center);
+    Add(id, r, enabled, click, label + ": " + value);
   }
 }
 
@@ -992,14 +1086,15 @@ class Dashboard : PaintedForm {
   float logScroll, logContent, logView; RectangleF logRect, thumbRect; bool dragging; float dragY0, scroll0;
   const float HeaderH = 60;
   public string HoverId { get { return hover; } }
-  public void AddHit(string id, RectangleF r, Func<Task> click) { Add(id, r, true, click); }
+  public void AddHit(string id, RectangleF r, Func<Task> click, string name = null) { Add(id, r, true, click, name, true); }
+  protected override bool CaptureKeys { get { return recording != null; } }
 
   public Dashboard(Engine e, TrayApp app, bool shotMode) {
     E = e; App = app; shot = shotMode;
     Text = "Earbud Info"; Icon = Theme.MakeIcon(32); BackColor = Theme.Bg; KeyPreview = true; FormBorderStyle = FormBorderStyle.Sizable;
     var wa = Screen.PrimaryScreen.WorkingArea; float S = Theme.S;
-    Size = new Size((int)Math.Min(1180 * S, wa.Width * 0.92), (int)Math.Min(720 * S, wa.Height * 0.92));
-    MinimumSize = new Size((int)Math.Min(960 * S, wa.Width * 0.9), (int)Math.Min(600 * S, wa.Height * 0.9));
+    Size = new Size((int)Math.Min(1180 * S, wa.Width * 0.92), (int)Math.Min(640 * S, wa.Height * 0.92));
+    MinimumSize = new Size((int)Math.Min(960 * S, wa.Width * 0.9), (int)Math.Min(620 * S, wa.Height * 0.9));
     if (shot) { StartPosition = FormStartPosition.Manual; Location = new Point(-30000, -30000); ShowInTaskbar = false; }
     else StartPosition = FormStartPosition.CenterScreen;
     E.Changed += () => { if (Visible) Invalidate(); };
@@ -1062,20 +1157,20 @@ class Dashboard : PaintedForm {
     Theme.Text(g, k, Theme.F(9.75f), Theme.Text2, new RectangleF(r.X + 18, y, r.Width / 2, 20));
     Theme.Text(g, v, Theme.F(9.75f), vc, new RectangleF(r.X + r.Width * 0.35f, y, r.Width * 0.65f - 18, 20), StringAlignment.Far);
   }
-  void Switch(Graphics g, string id, float right, float cy, bool? on, bool enabled, Func<Task> click) {
+  void Switch(Graphics g, string id, float right, float cy, bool? on, bool enabled, Func<Task> click, string name = null) {
     var r = new RectangleF(right - 42, cy - 12, 42, 24);
     Color track = on == true ? (hover == id ? Theme.AccentHover : Theme.Accent) : (hover == id ? Color.FromArgb(110, 110, 110) : Theme.Off);
     if (!enabled || !on.HasValue) track = Color.FromArgb(90, track);
     Theme.Fill(g, r, 12, track);
     float kx = on == true ? r.Right - 21 : r.X + 3;
     Theme.Circle(g, new RectangleF(kx, r.Y + 3, 18, 18), enabled && on.HasValue ? Color.White : Color.FromArgb(150, 150, 150));
-    Add(id, r, enabled && on.HasValue, click);
+    Add(id, r, enabled && on.HasValue, click, name == null ? null : name + (on == true ? ", on" : on == false ? ", off" : ""));
   }
-  void Pill(Graphics g, string id, RectangleF r, string text, bool enabled, Func<Task> click) {
+  void Pill(Graphics g, string id, RectangleF r, string text, bool enabled, Func<Task> click, string name = null) {
     Theme.Fill(g, r, r.Height / 2, hover == id ? Theme.Hover : Theme.Surface2);
     Theme.Text(g, text, Theme.F(9.25f, true), enabled ? Theme.Text1 : Theme.Text3, new RectangleF(r.X + 14, r.Y, r.Width - 44, r.Height), StringAlignment.Center, StringAlignment.Center);
     Theme.Icon(g, "\uE70D", 7, enabled ? Theme.Text2 : Theme.Text3, new RectangleF(r.Right - 32, r.Y, 20, r.Height));
-    Add(id, r, enabled, click);
+    Add(id, r, enabled, click, name == null ? text : name + ": " + text);
   }
   void IconTile(Graphics g, RectangleF r, string glyph) { Theme.Fill(g, r, 8, Theme.Surface2); Theme.Icon(g, glyph, r.Width * 0.32f, Theme.Text1, r); }
   static string Ago(DateTime t) { var s = (DateTime.Now - t).TotalSeconds; return s < 60 ? (int)s + "s ago" : s < 3600 ? (int)(s / 60) + " min ago" : t.ToString("HH:mm"); }
@@ -1085,6 +1180,7 @@ class Dashboard : PaintedForm {
     float W = LW, H = LH;
     DrawHeader(g, W);
     if (View == "settings") DrawSettings(g, W, H); else DrawHome(g, W, H);
+    DrawFocus(g);
   }
 
   void DrawHeader(Graphics g, float W) {
@@ -1103,21 +1199,25 @@ class Dashboard : PaintedForm {
       if (hover == ids[i]) g.FillRectangle(new SolidBrush(ids[i] == "close" ? Theme.CloseHover : Theme.Hover), r);
       Theme.Icon(g, glyphs[i], 7.5f, Theme.Text1, r);
     }
-    Add("min", new RectangleF(x, 0, bw, 36), true, () => { WindowState = FormWindowState.Minimized; return Done(); });
-    Add("max", new RectangleF(x + bw, 0, bw, 36), true, () => { WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; return Done(); });
-    Add("close", new RectangleF(x + bw * 2, 0, bw, 36), true, () => { Close(); return Done(); });
+    Add("min", new RectangleF(x, 0, bw, 36), true, () => { WindowState = FormWindowState.Minimized; return Done(); }, "Minimize", true);
+    Add("max", new RectangleF(x + bw, 0, bw, 36), true, () => { WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; return Done(); },
+      WindowState == FormWindowState.Maximized ? "Restore" : "Maximize", true);
+    Add("close", new RectangleF(x + bw * 2, 0, bw, 36), true, () => { Close(); return Done(); }, "Close (keeps running in the tray)", true);
 
     // settings button and status pill
     var gear = new RectangleF(x - 52, 12, 36, 36);
     Theme.Circle(g, gear, View == "settings" ? Theme.Accent : hover == "gear" ? Theme.Hover : Theme.Surface2);
     Theme.Icon(g, Theme.IcSettings, 11, View == "settings" ? Theme.OnAccent : Theme.Text1, gear);
-    Add("gear", gear, true, () => { View = View == "settings" ? "home" : "settings"; recording = null; if (App.Keys != null) App.Keys.Apply(); Invalidate(); return Done(); });
+    Add("gear", gear, true, () => { View = View == "settings" ? "home" : "settings"; recording = null; if (App.Keys != null) App.Keys.Apply(); Invalidate(); return Done(); },
+      View == "settings" ? "Back to dashboard" : "Settings", true);
 
-    string st = b == null ? (E.Loaded ? "No paired earbuds" : "Loading...") : b.Name + "  ·  " + (conn ? "Connected" : "Not connected");
-    float pw = Math.Min(300, g.MeasureString(st, Theme.F(9.5f)).Width + 44);
+    var cc = b == null ? null : b.Ctl;
+    bool ctlPending = conn && cc != null && !cc.Ready && cc.LeAddress != 0;
+    string st = b == null ? (E.Loaded ? "No paired earbuds" : "Loading...") : b.Name + "  ·  " + (!conn ? "Not connected" : ctlPending ? "Connected  ·  controls connecting..." : "Connected");
+    float pw = Math.Min(420, g.MeasureString(st, Theme.F(9.5f)).Width + 44);
     var pill = new RectangleF(gear.X - 12 - pw, 12, pw, 36);
     Theme.Fill(g, pill, 18, Theme.Surface);
-    Theme.Circle(g, new RectangleF(pill.X + 16, pill.Y + 14, 8, 8), conn ? Theme.Accent : Theme.Text3);
+    Theme.Circle(g, new RectangleF(pill.X + 16, pill.Y + 14, 8, 8), !conn ? Theme.Text3 : ctlPending ? Theme.Warn : Theme.Accent);
     Theme.Text(g, st, Theme.F(9.5f), Theme.Text1, new RectangleF(pill.X + 32, pill.Y, pill.Width - 40, pill.Height), StringAlignment.Near, StringAlignment.Center);
   }
 
@@ -1140,7 +1240,7 @@ class Dashboard : PaintedForm {
       if (chg[i]) Theme.Text(g, "Charging", Theme.F(8.25f, true), Theme.Accent, new RectangleF(cx - cw / 2, rb.Y + 180, cw, 18), StringAlignment.Center);
     }
     if (conn && c != null && !c.L.HasValue && b.Battery.HasValue)
-      Theme.Text(g, "Windows reports " + b.Battery + "% (one bud)  ·  " + c.Status, Theme.F(8.25f), Theme.Text2, new RectangleF(rb.X + 18, rb.Bottom - 26, rb.Width - 36, 18));
+      Theme.Text(g, "Windows reports " + b.Battery + "% (one bud)", Theme.F(8.25f), Theme.Text2, new RectangleF(rb.X + 18, rb.Bottom - 26, rb.Width - 36, 18));
 
     // Controls
     var rc = new RectangleF(x1, rb.Bottom + gap, w1, bottom - rb.Bottom - gap); Card(g, rc, "Controls");
@@ -1153,20 +1253,20 @@ class Dashboard : PaintedForm {
       Theme.Text(g, desc, Theme.F(8.25f), Theme.Text2, new RectangleF(rc.X + 64, ry + 22, rc.Width - 230, 18));
     };
     label(Theme.IcGame, "Game mode", "Lower audio delay");
-    Switch(g, "sw-game", right, ry + 21, c == null ? null : c.Game == null ? (bool?)null : c.Game == 1, E.CanControl(c != null && c.SupGame), () => E.ToggleGame()); ry += rowH;
+    Switch(g, "sw-game", right, ry + 21, c == null ? null : c.Game == null ? (bool?)null : c.Game == 1, E.CanControl(c != null && c.SupGame), () => E.ToggleGame(), "Game mode"); ry += rowH;
     label(Theme.IcEq, "Sound preset", "Earbud equalizer");
     var eqR = new RectangleF(right - 140, ry + 6, 140, 32);
     Pill(g, "eq", eqR, c != null && c.Eq.HasValue && c.Eq.Value < Philips.EqNames.Length ? Philips.EqNames[c.Eq.Value] : "—", E.CanControl(c != null && c.SupEq && c.Eq.HasValue),
-      () => { ShowMenu(DropMenu(Philips.EqNames, c.Eq, v => E.SetEq(v)), eqR); return Done(); }); ry += rowH;
+      () => { ShowMenu(DropMenu(Philips.EqNames, c.Eq, v => E.SetEq(v)), eqR); return Done(); }, "Sound preset"); ry += rowH;
     label(Theme.IcBass, "Dynamic bass", "Bass boost at low volume");
-    Switch(g, "sw-bass", right, ry + 21, c == null ? null : c.Bass == null ? (bool?)null : c.Bass == 1, E.CanControl(c != null && c.SupBass), () => E.ToggleBass()); ry += rowH;
+    Switch(g, "sw-bass", right, ry + 21, c == null ? null : c.Bass == null ? (bool?)null : c.Bass == 1, E.CanControl(c != null && c.SupBass), () => E.ToggleBass(), "Dynamic bass"); ry += rowH;
     label(Theme.IcClock, "Auto power-off", "When idle out of the case");
     var apoR = new RectangleF(right - 140, ry + 6, 140, 32);
     Pill(g, "apo", apoR, c != null && c.Apo.HasValue && c.Apo.Value < Philips.ApoNames.Length ? Philips.ApoNames[c.Apo.Value] : "—", E.CanControl(c != null && c.SupApo && c.Apo.HasValue),
-      () => { ShowMenu(DropMenu(Philips.ApoNames, c.Apo, v => E.SetApo(v)), apoR); return Done(); });
+      () => { ShowMenu(DropMenu(Philips.ApoNames, c.Apo, v => E.SetApo(v)), apoR); return Done(); }, "Auto power-off");
 
     // Audio
-    var ra = new RectangleF(x2, top, w2, 196); Card(g, ra, "Audio");
+    var ra = new RectangleF(x2, top, w2, 222); Card(g, ra, "Audio");
     var stereo = b == null ? null : b.Audio.FirstOrDefault(a => a.Render && !a.Name.Contains("Hands-Free"));
     var hf = b == null ? null : b.Audio.FirstOrDefault(a => a.Render && a.Name.Contains("Hands-Free"));
     string mode; Color mc;
@@ -1267,14 +1367,14 @@ class Dashboard : PaintedForm {
       Theme.Text(g, bud.Name, Theme.F(10, true), Theme.Text1, new RectangleF(row.X + 42, row.Y + 7, row.Width - 180, 20));
       bool full = bud.Ctl.Ready || bud.Ctl.LeAddress != 0;
       Theme.Text(g, (bud.Connected ? "Connected" : "Paired, not connected") + "  ·  " + (full ? "Diagnostics + controls" : "Diagnostics"), Theme.F(8.25f), Theme.Text2, new RectangleF(row.X + 42, row.Y + 27, row.Width - 60, 16));
-      Add(id, row, true, () => { E.Select(bb); return Done(); });
+      Add(id, row, true, () => { E.Select(bb); return Done(); }, bud.Name + (sel ? ", shown" : "") + (isDef ? ", default" : ""));
       var chip = new RectangleF(row.Right - 122, row.Y + 12, 110, 28);
       if (isDef) { Theme.Fill(g, chip, 14, Theme.Surface2); Theme.Text(g, "Default", Theme.F(8.75f, true), Theme.Accent, chip, StringAlignment.Center, StringAlignment.Center); }
-      else if (hover == id || hover == did) {
-        Theme.Fill(g, chip, 14, hover == did ? Theme.Hover : Theme.Bg);
-        Theme.Text(g, "Make default", Theme.F(8.75f, true), Theme.Text1, chip, StringAlignment.Center, StringAlignment.Center);
+      else {
+        if (hover == did) Theme.Fill(g, chip, 14, Theme.Hover);
+        Theme.Text(g, "Make default", Theme.F(8.75f, true), hover == did ? Theme.Text1 : Theme.Text2, chip, StringAlignment.Center, StringAlignment.Center);
       }
-      Add(did, chip, !isDef, () => { Settings.Set("defaultDevice", bb.MacHex); E.Select(bb); Invalidate(); return Done(); });
+      Add(did, chip, !isDef, () => { Settings.Set("defaultDevice", bb.MacHex); E.Select(bb); Invalidate(); return Done(); }, "Make " + bud.Name + " the default");
       y += 58;
     }
 
@@ -1284,7 +1384,7 @@ class Dashboard : PaintedForm {
     Action<string, string, string, bool, Func<Task>> opt = (id, name, desc, on, click) => {
       Theme.Text(g, name, Theme.F(10, true), Theme.Text1, new RectangleF(rg.X + 18, y, rg.Width - 90, 20));
       Theme.Text(g, desc, Theme.F(8.25f), Theme.Text2, new RectangleF(rg.X + 18, y + 20, rg.Width - 90, 16));
-      Switch(g, id, rg.Right - 18, y + 18, on, true, click);
+      Switch(g, id, rg.Right - 18, y + 18, on, true, click, name);
       y += 54;
     };
     opt("st-startup", "Start with Windows", "Runs quietly in the tray when you sign in", Settings.StartWithWindows, () => { Settings.StartWithWindows = !Settings.StartWithWindows; Invalidate(); return Done(); });
@@ -1309,7 +1409,8 @@ class Dashboard : PaintedForm {
       Theme.Text(g, txt, Theme.F(9.25f, true), rec ? Theme.OnAccent : txt == "Not set" ? Theme.Text3 : Theme.Text1, chip, StringAlignment.Center, StringAlignment.Center);
       if (failed && !rec) Theme.Text(g, "Used by another app", Theme.F(8), Theme.Warn, new RectangleF(chip.X - 140, y + 10, 130, 16), StringAlignment.Far);
       var rid = id;
-      Add(hid, chip, true, () => { recording = recording == rid ? null : rid; if (App.Keys != null) { if (recording != null) App.Keys.Suspend(); else App.Keys.Apply(); } Focus(); Invalidate(); return Done(); });
+      Add(hid, chip, true, () => { recording = recording == rid ? null : rid; if (App.Keys != null) { if (recording != null) App.Keys.Suspend(); else App.Keys.Apply(); } Focus(); Invalidate(); return Done(); },
+        Shortcuts.Names[i] + " shortcut: " + txt);
       y += 46;
     }
   }
@@ -1317,50 +1418,56 @@ class Dashboard : PaintedForm {
 
 // Dark, rounded dropdown menus that match the app (used by the dashboard pickers and the tray menu).
 class DarkMenu : ToolStripProfessionalRenderer {
+  bool checks;   // pickers show a check column; the tray menu centres its labels
   public DarkMenu() : base(new DarkColors()) { RoundedEdges = false; }
   public static ContextMenuStrip Strip(bool checks) {
     float S = Theme.S;
-    var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = checks, BackColor = Theme.Surface2, ForeColor = Theme.Text1, Renderer = new DarkMenu(),
+    var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = false, BackColor = Theme.Surface2, ForeColor = Theme.Text1, Renderer = new DarkMenu { checks = checks },
       Font = new Font("Segoe UI", 9.75f), Padding = new Padding(0, (int)(5 * S), 0, (int)(5 * S)), DropShadowEnabled = true };
     m.HandleCreated += (s, e) => Dwm.Style(m.Handle);
     return m;
   }
-  public static ToolStripMenuItem Item(string text, bool check) {
+  public static ToolStripMenuItem Item(string text, bool check, bool checkColumn = false) {
     float S = Theme.S;
-    return new ToolStripMenuItem(text) { ForeColor = Theme.Text1, Checked = check, Padding = new Padding((int)(4 * S), (int)(6 * S), (int)(18 * S), (int)(6 * S)) };
+    return new ToolStripMenuItem(text) { ForeColor = Theme.Text1, Checked = check,
+      Padding = new Padding((int)((checkColumn ? 24 : 18) * S), (int)(6 * S), (int)(18 * S), (int)(6 * S)) };
   }
   public static ContextMenuStrip Make(IEnumerable<string> items, int? current, Func<int, Task> pick) {
     var m = Strip(true); int i = 0;
-    foreach (var s in items) { int k = i; var it = Item(s, current == i); it.Click += async (a, b) => await pick(k); m.Items.Add(it); i++; }
-    m.MinimumSize = new Size((int)(170 * Theme.S), 0);
+    foreach (var s in items) { int k = i; var it = Item(s, current == i, true); it.Click += async (a, b) => await pick(k); m.Items.Add(it); i++; }
+    m.MinimumSize = new Size((int)(160 * Theme.S), 0);
     return m;
+  }
+  // The part of an item that is inside the menu, so highlight and labels are symmetric.
+  static Rectangle Row(ToolStripItem it) {
+    var o = it.Owner; int w = o == null ? it.Width : Math.Min(it.Width, o.Width - 2 * it.Bounds.X);
+    return new Rectangle(0, 0, Math.Max(0, w), it.Height);
   }
   protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) { e.Graphics.Clear(Theme.Surface2); }
   protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }   // Windows draws the rounded border
   protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+  protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) { }
   protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
     if (!e.Item.Selected || !e.Item.Enabled) return;
-    var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; float S = Theme.S;
-    Theme.Fill(g, new RectangleF(5 * S, 1 * S, e.Item.Width - 10 * S, e.Item.Height - 2 * S), 6 * S, Theme.Hover);
+    var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; float S = Theme.S; var r = Row(e.Item);
+    Theme.Fill(g, new RectangleF(5 * S, 1 * S, r.Width - 10 * S, r.Height - 2 * S), 6 * S, Theme.Hover);
   }
-  protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
-    var g = e.Graphics; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-    var r = e.ImageRectangle;
-    using (var f = new Font(Theme.IconFont, 9.75f)) using (var b = new SolidBrush(Theme.Accent))
-    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-      g.DrawString("\uE73E", f, b, new RectangleF(r.X, r.Y, r.Width + 2, r.Height), sf);
-  }
+  // Labels (and the check mark) drawn by us, centred vertically in the row.
   protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
-    var mi = e.Item as ToolStripMenuItem;
-    e.TextColor = mi != null && mi.Checked ? Theme.Accent : Theme.Text1;
-    base.OnRenderItemText(e);
+    var mi = e.Item as ToolStripMenuItem; bool on = mi != null && mi.Checked; float S = Theme.S;
+    var row = Row(e.Item); var g = e.Graphics;
+    var col = on ? Theme.Accent : Theme.Text1;
+    var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+    if (!checks) { TextRenderer.DrawText(g, e.Text, e.TextFont, row, col, flags | TextFormatFlags.HorizontalCenter); return; }
+    if (on) using (var f = new Font(Theme.IconFont, 9f)) TextRenderer.DrawText(g, "\uE73E", f, new Rectangle((int)(6 * S), 0, (int)(18 * S), row.Height), Theme.Accent, flags | TextFormatFlags.HorizontalCenter);
+    int x = (int)(28 * S);
+    TextRenderer.DrawText(g, e.Text, e.TextFont, new Rectangle(x, 0, row.Width - x, row.Height), col, flags | TextFormatFlags.Left);
   }
   protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
-    float S = Theme.S; int y = e.Item.Height / 2;
-    using (var p = new Pen(Theme.Hover)) e.Graphics.DrawLine(p, (int)(10 * S), y, e.Item.Width - (int)(10 * S), y);
+    float S = Theme.S; int y = e.Item.Height / 2; var r = Row(e.Item);
+    using (var p = new Pen(Theme.Hover)) e.Graphics.DrawLine(p, (int)(10 * S), y, r.Width - (int)(10 * S), y);
   }
 }
-
 class DarkColors : ProfessionalColorTable {
   public override Color MenuItemSelected { get { return Theme.Hover; } }
   public override Color MenuItemBorder { get { return Theme.Hover; } }
@@ -1483,6 +1590,10 @@ static class Program {
       var m = DarkMenu.Make(Philips.EqNames, 3, v => Task.FromResult(0)); var h = m.Handle;
       m.Size = m.GetPreferredSize(Size.Empty); m.Items[1].Select();
       using (var bmp = new Bitmap(m.Width, m.Height)) { m.DrawToBitmap(bmp, new Rectangle(0, 0, m.Width, m.Height)); bmp.Save(args[1]); }
+      var t = DarkMenu.Strip(false);
+      foreach (var s in new[] { "Quick controls", "Open dashboard", "-", "Exit" }) { if (s == "-") t.Items.Add(new ToolStripSeparator()); else t.Items.Add(DarkMenu.Item(s, false)); }
+      h = t.Handle; t.Size = t.GetPreferredSize(Size.Empty); t.Items[0].Select();
+      using (var bmp = new Bitmap(t.Width, t.Height)) { t.DrawToBitmap(bmp, new Rectangle(0, 0, t.Width, t.Height)); bmp.Save(args[1].Replace(".png", "-tray.png")); }
       return;
     }
     if (args.Length > 1 && args[0] == "--shot") { Shot(args[1], args.Length > 2 ? int.Parse(args[2]) : 20); return; }
