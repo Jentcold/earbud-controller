@@ -6,6 +6,16 @@ Other Bluetooth earbuds work too, for diagnostics only (connection, Windows batt
 
 > Not affiliated with, endorsed by, or supported by Philips or TP Vision. "Philips" is a trademark of its owner and is used here only to say which earbuds this works with.
 
+<p align="center"><img src="docs/quick-panel.png" width="360" alt="Quick panel"></p>
+
+| Dashboard | Settings |
+|---|---|
+| ![Dashboard](docs/dashboard.png) | ![Settings](docs/settings.png) |
+
+<p align="center"><img src="docs/pill.png" alt="Shortcut popup"><br><sub>Popup shown above the taskbar when you use a shortcut</sub></p>
+
+<sub>Screenshots use made-up demo data (`EarbudInfo.exe --demo-shot docs\dashboard.png`).</sub>
+
 ## Features
 
 - **Quick panel** (`Ctrl+9` or click the tray icon) — battery rings for left, right and case; one-click game mode, dynamic bass and sound preset; now-playing with album art, play/pause, previous/next, shuffle and repeat.

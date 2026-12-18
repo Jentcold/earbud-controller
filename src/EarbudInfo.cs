@@ -711,6 +711,27 @@ class Engine {
   public Task SetEq(int v) { return Set(Cmd.EqSet, v, Cmd.EqGet, x => x.Eq, false); }
   public Task SetApo(int v) { return Set(Cmd.ApoSet, v, Cmd.ApoGet, x => x.Apo, false); }
   public bool CanControl(bool supported) { return Cur != null && Cur.Connected && Cur.Ctl.Ready && !Sending && supported; }
+
+  // Made-up data for README screenshots (--demo-shot): no real addresses, devices or media.
+  public Task Demo() {
+    var a = new Bud { Address = 0x001A2B3C4D5E, Name = "Philips TAQ2000", Connected = true, Battery = 80, Rssi = -48, RssiAt = DateTime.Now.AddSeconds(-12), PairedSince = new DateTime(2026, 1, 15) };
+    var k = a.Ctl; k.Ready = true; k.Status = "Connected"; k.L = 80; k.R = 70; k.Case = 60; k.Charge = 0; k.Game = 0; k.Eq = 3; k.Bass = 1; k.Apo = 0;
+    k.SupGame = k.SupEq = k.SupBass = k.SupApo = true; k.Fw = "V2.0.4.6"; k.Chip = "Bluetrum AB5716D";
+    a.Audio = new List<Endpoint> { new Endpoint { Name = "Headphones (Philips TAQ2000)", Render = true, IsDefault = true, Peak = 0.2f, Format = "44.1 kHz, 2 ch, 32-bit" } };
+    var b = new Bud { Address = 0x0A0B0C0D0E0F, Name = "Other Earbuds", Connected = false };
+    Buds = new List<Bud> { a, b }; Cur = a; Loaded = true;
+    Media.Title = "Midnight Drive"; Media.Artist = "Example Artist"; Media.App = "Spotify"; Media.Playing = true;
+    Media.CanShuffle = Media.CanRepeat = true; Media.Shuffle = true; Media.Repeat = 2;
+    var art = new Bitmap(128, 128);
+    using (var g = Graphics.FromImage(art)) {
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var br = new LinearGradientBrush(new Rectangle(0, 0, 128, 128), Color.FromArgb(30, 215, 96), Color.FromArgb(40, 30, 90), 45f)) g.FillRectangle(br, 0, 0, 128, 128);
+      using (var br = new SolidBrush(Color.FromArgb(70, 255, 255, 255))) { g.FillEllipse(br, 52, 18, 64, 64); g.FillEllipse(br, 14, 66, 40, 40); }
+    }
+    Media.Art = art;
+    foreach (var s in new[] { "Connected to the Philips control channel", "You set sound preset to Powerful", "Earbuds: game mode switched OFF", "You set dynamic bass ON", "Earbuds: battery level changed" }) L.Add(s);
+    Changed(); return Task.FromResult(0);
+  }
 }
 
 // Short confirmation chime played through the default output (your earbuds).
@@ -1319,7 +1340,7 @@ class TrayApp : ApplicationContext {
       System.Threading.ThreadPool.RegisterWaitForSingleObject(evt, (o, timedOut) => ui.BeginInvoke(new Action(OpenMain)), null, -1, false);
     }
     if (showMain) Main.Show();
-    var t = E.Init();
+    var t = Program.DemoMode ? E.Demo() : E.Init();
   }
   // One notification when a bud or the case drops to 20%, another at 10%. Resets once it charges back above 30%.
   Dictionary<string, int> warned = new Dictionary<string, int>();
@@ -1387,11 +1408,13 @@ class TrayApp : ApplicationContext {
 }
 
 static class Program {
+  public static bool DemoMode;
   public const string OpenEvent = "EarbudInfo.Open";
   [STAThread] static void Main(string[] args) {
     try { Native.SetProcessDPIAware(); } catch { }
     Theme.S = Native.Scale();
     Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+    if (args.Length > 1 && args[0] == "--demo-shot") { DemoMode = true; Shot(args[1], 2); return; }
     if (args.Length > 1 && args[0] == "--shot") { Shot(args[1], args.Length > 2 ? int.Parse(args[2]) : 20); return; }
     bool fresh; var mutex = new System.Threading.Mutex(true, "EarbudInfo.SingleInstance", out fresh);
     if (!fresh) {   // already running: show its window instead of starting a second copy

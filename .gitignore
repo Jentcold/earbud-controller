@@ -4,3 +4,4 @@ bin/
 *.settings.txt
 *.le-addresses.txt
 *.png
+!docs/*.png
