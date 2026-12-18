@@ -1435,12 +1435,11 @@ class DarkMenu : ToolStripProfessionalRenderer {
   public static ContextMenuStrip Make(IEnumerable<string> items, int? current, Func<int, Task> pick) {
     var m = Strip(true); int i = 0;
     foreach (var s in items) { int k = i; var it = Item(s, current == i, true); it.Click += async (a, b) => await pick(k); m.Items.Add(it); i++; }
-    m.MinimumSize = new Size((int)(160 * Theme.S), 0);
     return m;
   }
   // The part of an item that is inside the menu, so highlight and labels are symmetric.
   static Rectangle Row(ToolStripItem it) {
-    var o = it.Owner; int w = o == null ? it.Width : Math.Min(it.Width, o.Width - 2 * it.Bounds.X);
+    var o = it.Owner; int w = o == null ? it.Width : o.Width - 2 * it.Bounds.X;
     return new Rectangle(0, 0, Math.Max(0, w), it.Height);
   }
   protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) { e.Graphics.Clear(Theme.Surface2); }
