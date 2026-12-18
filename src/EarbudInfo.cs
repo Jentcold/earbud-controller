@@ -186,16 +186,32 @@ class Philips {
   public string Fw, Chip;
   public DateTime LastBattQuery; public const int BatteryEvery = 300;
   public Action<string> Log = s => { };
-  BluetoothLEDevice dev; GattCharacteristic ch; DateTime nextTry; string chipVendor;
+  BluetoothLEDevice dev; GattCharacteristic ch; GattSession session; DateTime nextTry, downSince; string chipVendor;
 
+  // Closes the LE link but keeps the last readings (for the tray tooltip).
+  void Drop() {
+    Ready = false; ch = null;
+    if (session != null) { try { session.Dispose(); } catch { } session = null; }
+    if (dev != null) { try { dev.Dispose(); } catch { } dev = null; }
+  }
+  public void ReconnectSoon() { if (!Ready && !Connecting) nextTry = DateTime.MinValue; }
   public void Reset() {
-    Ready = false; ch = null; if (dev != null) { try { dev.Dispose(); } catch { } dev = null; }
+    Drop();
     L = R = Case = Charge = Game = Eq = Bass = Apo = null; Status = "Looking for the control channel...";
   }
 
   public async Task Tick(bool classicConnected) {
     if (!classicConnected) { if (Ready || dev != null) Reset(); return; }
     if (!Ready) { if (LeAddress != 0 && !Connecting && DateTime.Now > nextTry) await Connect(); return; }
+    // Windows can drop an idle LE link without telling us; notice within a few seconds and reconnect.
+    if (dev != null && dev.ConnectionStatus != BluetoothConnectionStatus.Connected) {
+      if (downSince == DateTime.MinValue) downSince = DateTime.Now;
+      else if ((DateTime.Now - downSince).TotalSeconds > 3) {
+        Log("Control channel dropped, reconnecting"); Drop(); Status = "Reconnecting..."; nextTry = DateTime.MinValue; downSince = DateTime.MinValue;
+      }
+      return;
+    }
+    downSince = DateTime.MinValue;
     if ((DateTime.Now - LastBattQuery).TotalSeconds > BatteryEvery) await QueryBattery();
   }
 
@@ -204,21 +220,26 @@ class Philips {
     nextTry = DateTime.Now.AddSeconds(20);
     try {
       GattDeviceServicesResult sr = null;
+      Drop();
       for (int i = 0; i < 4; i++) {
         if (dev != null) { try { dev.Dispose(); } catch { } }
         dev = await W.A(BluetoothLEDevice.FromBluetoothAddressAsync(LeAddress));
         if (dev == null) break;
-        sr = await W.A(dev.GetGattServicesAsync(BluetoothCacheMode.Uncached));
-        if (sr.Status == GattCommunicationStatus.Success) break;
-        await Task.Delay(1500);
+        if (session == null) {   // ask Windows to keep this link up instead of dropping it when idle
+          try { session = await W.A(GattSession.FromDeviceIdAsync(dev.BluetoothDeviceId)); session.MaintainConnection = true; } catch { }
+        }
+        // cached service list first (fast); a full rescan only if the Philips service is missing
+        sr = await W.A(dev.GetGattServicesAsync(i == 0 ? BluetoothCacheMode.Cached : BluetoothCacheMode.Uncached));
+        if (sr.Status == GattCommunicationStatus.Success && sr.Services.Any(s => s.Uuid == Service)) break;
+        if (i > 0) await Task.Delay(1000);
       }
       if (sr == null || sr.Status != GattCommunicationStatus.Success) { Status = "Control channel unreachable, retrying..."; Connecting = false; return; }
       var svc = sr.Services.FirstOrDefault(s => s.Uuid == Service);
       if (svc == null) { Status = "No Philips control channel on this device"; nextTry = DateTime.Now.AddMinutes(5); Connecting = false; return; }
-      var cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Uncached));
+      var cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Cached));
       ch = cr.Characteristics.FirstOrDefault(c => c.Uuid == Char);
       if (ch == null) {   // Windows sometimes returns an incomplete list right after another program used the earbuds
-        cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Cached));
+        cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Uncached));
         ch = cr.Characteristics.FirstOrDefault(c => c.Uuid == Char);
       }
       if (ch == null) { Status = "Connecting to the control channel..."; nextTry = DateTime.Now.AddSeconds(3); Connecting = false; return; }
@@ -255,11 +276,11 @@ class Philips {
 
   async Task Send(byte[] frame) {
     var c = ch;
-    if (c == null || c.Uuid != Char) return;   // only ever write to the PHILIPS control characteristic
+    if (c == null || c.Uuid != Char || (!Ready && !Connecting)) return;   // only ever write to the PHILIPS control characteristic, and only while it is up
     try {
-      var st = await W.A(c.WriteValueAsync(W.Buf(frame), GattWriteOption.WriteWithResponse), 8000);
-      if (st != GattCommunicationStatus.Success) { Log("Write failed: " + st); Ready = false; Status = "Reconnecting..."; nextTry = DateTime.Now; }
-    } catch (Exception ex) { Log("Write error: " + ex.Message); Ready = false; Status = "Reconnecting..."; nextTry = DateTime.Now.AddSeconds(3); }
+      var st = await W.A(c.WriteValueAsync(W.Buf(frame), GattWriteOption.WriteWithResponse), 4000);
+      if (st != GattCommunicationStatus.Success) { Log("Write failed: " + st); Drop(); Status = "Reconnecting..."; nextTry = DateTime.MinValue; }
+    } catch (Exception ex) { Log("Write error: " + ex.Message); Drop(); Status = "Reconnecting..."; nextTry = DateTime.MinValue; }
     await Task.Delay(120);
   }
 
@@ -684,7 +705,7 @@ class Engine {
     try {
       if (ticks % 3 == 0 || !Loaded) Follow();
       bool active = Active();
-      if (active && !wasActive && Cur != null) Cur.Ctl.LastBattQuery = DateTime.MinValue;
+      if (active && !wasActive && Cur != null) { Cur.Ctl.LastBattQuery = DateTime.MinValue; Cur.Ctl.ReconnectSoon(); }
       wasActive = active;
       if (Cur != null) {
         if (active) await Probe.Refresh(Cur);
@@ -805,10 +826,7 @@ class PaintedForm : Form {
   }
   protected void ShowMenu(ContextMenuStrip m, RectangleF under) { m.Show(PointToScreen(new Point((int)(under.X * Theme.S), (int)(under.Bottom * Theme.S + 4)))); }
   protected ContextMenuStrip DropMenu(IEnumerable<string> items, int? current, Func<int, Task> pick) {
-    var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true, BackColor = Theme.Surface2, ForeColor = Theme.Text1, Renderer = new ToolStripProfessionalRenderer(new DarkColors()) };
-    int i = 0;
-    foreach (var s in items) { int k = i; var it = new ToolStripMenuItem(s) { ForeColor = Theme.Text1, Checked = current == i }; it.Click += async (a, b) => await pick(k); m.Items.Add(it); i++; }
-    return m;
+    return DarkMenu.Make(items, current, pick);
   }
 }
 
@@ -1297,6 +1315,52 @@ class Dashboard : PaintedForm {
   }
 }
 
+// Dark, rounded dropdown menus that match the app (used by the dashboard pickers and the tray menu).
+class DarkMenu : ToolStripProfessionalRenderer {
+  public DarkMenu() : base(new DarkColors()) { RoundedEdges = false; }
+  public static ContextMenuStrip Strip(bool checks) {
+    float S = Theme.S;
+    var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = checks, BackColor = Theme.Surface2, ForeColor = Theme.Text1, Renderer = new DarkMenu(),
+      Font = new Font("Segoe UI", 9.75f), Padding = new Padding(0, (int)(5 * S), 0, (int)(5 * S)), DropShadowEnabled = true };
+    m.HandleCreated += (s, e) => Dwm.Style(m.Handle);
+    return m;
+  }
+  public static ToolStripMenuItem Item(string text, bool check) {
+    float S = Theme.S;
+    return new ToolStripMenuItem(text) { ForeColor = Theme.Text1, Checked = check, Padding = new Padding((int)(4 * S), (int)(6 * S), (int)(18 * S), (int)(6 * S)) };
+  }
+  public static ContextMenuStrip Make(IEnumerable<string> items, int? current, Func<int, Task> pick) {
+    var m = Strip(true); int i = 0;
+    foreach (var s in items) { int k = i; var it = Item(s, current == i); it.Click += async (a, b) => await pick(k); m.Items.Add(it); i++; }
+    m.MinimumSize = new Size((int)(170 * Theme.S), 0);
+    return m;
+  }
+  protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) { e.Graphics.Clear(Theme.Surface2); }
+  protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }   // Windows draws the rounded border
+  protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+  protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
+    if (!e.Item.Selected || !e.Item.Enabled) return;
+    var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; float S = Theme.S;
+    Theme.Fill(g, new RectangleF(5 * S, 1 * S, e.Item.Width - 10 * S, e.Item.Height - 2 * S), 6 * S, Theme.Hover);
+  }
+  protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
+    var g = e.Graphics; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    var r = e.ImageRectangle;
+    using (var f = new Font(Theme.IconFont, 9.75f)) using (var b = new SolidBrush(Theme.Accent))
+    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+      g.DrawString("\uE73E", f, b, new RectangleF(r.X, r.Y, r.Width + 2, r.Height), sf);
+  }
+  protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
+    var mi = e.Item as ToolStripMenuItem;
+    e.TextColor = mi != null && mi.Checked ? Theme.Accent : Theme.Text1;
+    base.OnRenderItemText(e);
+  }
+  protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
+    float S = Theme.S; int y = e.Item.Height / 2;
+    using (var p = new Pen(Theme.Hover)) e.Graphics.DrawLine(p, (int)(10 * S), y, e.Item.Width - (int)(10 * S), y);
+  }
+}
+
 class DarkColors : ProfessionalColorTable {
   public override Color MenuItemSelected { get { return Theme.Hover; } }
   public override Color MenuItemBorder { get { return Theme.Hover; } }
@@ -1323,11 +1387,11 @@ class TrayApp : ApplicationContext {
       if (!tipShown && tray != null) { tipShown = true; tray.ShowBalloonTip(3000, "Earbud Info is still running", "Press " + Shortcuts.Panel + " or click the tray icon for quick controls.", ToolTipIcon.None); }
     };
     if (!shot) {
-      var menu = new ContextMenuStrip { ShowImageMargin = false, BackColor = Theme.Surface2, ForeColor = Theme.Text1, Renderer = new ToolStripProfessionalRenderer(new DarkColors()) };
-      menu.Items.Add(new ToolStripMenuItem("Quick controls", null, (s, e) => Fly.ShowFly()) { ForeColor = Theme.Text1 });
-      menu.Items.Add(new ToolStripMenuItem("Open dashboard", null, (s, e) => OpenMain()) { ForeColor = Theme.Text1 });
+      var menu = DarkMenu.Strip(false);
+      var mq = DarkMenu.Item("Quick controls", false); mq.Click += (s, e) => Fly.ShowFly(); menu.Items.Add(mq);
+      var mo = DarkMenu.Item("Open dashboard", false); mo.Click += (s, e) => OpenMain(); menu.Items.Add(mo);
       menu.Items.Add(new ToolStripSeparator());
-      menu.Items.Add(new ToolStripMenuItem("Exit", null, (s, e) => Quit()) { ForeColor = Theme.Text1 });
+      var mx = DarkMenu.Item("Exit", false); mx.Click += (s, e) => Quit(); menu.Items.Add(mx);
       tray = new NotifyIcon { Icon = Theme.MakeIcon(SystemInformation.SmallIconSize.Width * 2), Text = "Earbud Info", Visible = true, ContextMenuStrip = menu };
       tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Fly.Toggle(); };
       E.Changed += UpdateTrayText; E.Changed += CheckBattery;
@@ -1415,6 +1479,12 @@ static class Program {
     Theme.S = Native.Scale();
     Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
     if (args.Length > 1 && args[0] == "--demo-shot") { DemoMode = true; Shot(args[1], 2); return; }
+    if (args.Length > 1 && args[0] == "--menu-shot") {
+      var m = DarkMenu.Make(Philips.EqNames, 3, v => Task.FromResult(0)); var h = m.Handle;
+      m.Size = m.GetPreferredSize(Size.Empty); m.Items[1].Select();
+      using (var bmp = new Bitmap(m.Width, m.Height)) { m.DrawToBitmap(bmp, new Rectangle(0, 0, m.Width, m.Height)); bmp.Save(args[1]); }
+      return;
+    }
     if (args.Length > 1 && args[0] == "--shot") { Shot(args[1], args.Length > 2 ? int.Parse(args[2]) : 20); return; }
     bool fresh; var mutex = new System.Threading.Mutex(true, "EarbudInfo.SingleInstance", out fresh);
     if (!fresh) {   // already running: show its window instead of starting a second copy
