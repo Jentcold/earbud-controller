@@ -187,6 +187,9 @@ class Philips {
   public DateTime LastBattQuery; public const int BatteryEvery = 300;
   public Action<string> Log = s => { };
   BluetoothLEDevice dev; GattCharacteristic ch; GattSession session; DateTime nextTry, downSince; string chipVendor;
+  bool classicUp, everReady; int tries;   // retry quickly after the earbuds connect; the LE side comes up a few seconds after the audio
+  // 2, 3, ... 8 s for the first dozen tries, then every 30 s.
+  TimeSpan Backoff() { tries++; return TimeSpan.FromSeconds(tries <= 12 ? Math.Min(1 + tries, 8) : 30); }
 
   // Closes the LE link but keeps the last readings (for the tray tooltip).
   void Drop() {
@@ -201,7 +204,8 @@ class Philips {
   }
 
   public async Task Tick(bool classicConnected) {
-    if (!classicConnected) { if (Ready || dev != null) Reset(); return; }
+    if (!classicConnected) { if (Ready || dev != null) Reset(); classicUp = false; return; }
+    if (!classicUp) { classicUp = true; tries = 0; nextTry = DateTime.MinValue; Status = "Connecting to the control channel..."; }
     if (!Ready) { if (LeAddress != 0 && !Connecting && DateTime.Now > nextTry) await Connect(); return; }
     // Windows can drop an idle LE link without telling us; notice within a few seconds and reconnect.
     if (dev != null && dev.ConnectionStatus != BluetoothConnectionStatus.Connected) {
@@ -217,35 +221,37 @@ class Philips {
 
   async Task Connect() {
     Connecting = true; Status = "Connecting to the control channel...";
-    nextTry = DateTime.Now.AddSeconds(20);
+    nextTry = DateTime.Now + Backoff();
     try {
       GattDeviceServicesResult sr = null;
       Drop();
-      for (int i = 0; i < 4; i++) {
+      for (int i = 0; i < 2; i++) {   // short attempts; the retry timer above does the waiting
         if (dev != null) { try { dev.Dispose(); } catch { } }
-        dev = await W.A(BluetoothLEDevice.FromBluetoothAddressAsync(LeAddress));
+        dev = await W.A(BluetoothLEDevice.FromBluetoothAddressAsync(LeAddress), 6000);
         if (dev == null) break;
         if (session == null) {   // ask Windows to keep this link up instead of dropping it when idle
-          try { session = await W.A(GattSession.FromDeviceIdAsync(dev.BluetoothDeviceId)); session.MaintainConnection = true; } catch { }
+          try { session = await W.A(GattSession.FromDeviceIdAsync(dev.BluetoothDeviceId), 6000); session.MaintainConnection = true; } catch { }
         }
         // cached service list first (fast); a full rescan only if the Philips service is missing
-        sr = await W.A(dev.GetGattServicesAsync(i == 0 ? BluetoothCacheMode.Cached : BluetoothCacheMode.Uncached));
+        sr = await W.A(dev.GetGattServicesAsync(i == 0 ? BluetoothCacheMode.Cached : BluetoothCacheMode.Uncached), 8000);
         if (sr.Status == GattCommunicationStatus.Success && sr.Services.Any(s => s.Uuid == Service)) break;
-        if (i > 0) await Task.Delay(1000);
       }
       if (sr == null || sr.Status != GattCommunicationStatus.Success) { Status = "Control channel unreachable, retrying..."; Connecting = false; return; }
       var svc = sr.Services.FirstOrDefault(s => s.Uuid == Service);
-      if (svc == null) { Status = "No Philips control channel on this device"; nextTry = DateTime.Now.AddMinutes(5); Connecting = false; return; }
+      if (svc == null) {
+        if (everReady || tries <= 12) { Status = "Connecting to the control channel..."; Connecting = false; return; }
+        Status = "No Philips control channel on this device"; nextTry = DateTime.Now.AddMinutes(5); Connecting = false; return;
+      }
       var cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Cached));
       ch = cr.Characteristics.FirstOrDefault(c => c.Uuid == Char);
       if (ch == null) {   // Windows sometimes returns an incomplete list right after another program used the earbuds
         cr = await W.A(svc.GetCharacteristicsAsync(BluetoothCacheMode.Uncached));
         ch = cr.Characteristics.FirstOrDefault(c => c.Uuid == Char);
       }
-      if (ch == null) { Status = "Connecting to the control channel..."; nextTry = DateTime.Now.AddSeconds(3); Connecting = false; return; }
+      if (ch == null) { Status = "Connecting to the control channel..."; Connecting = false; return; }
       W.On(ch, "ValueChanged", new TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs>((x, e) => Feed(W.Bytes(e.CharacteristicValue))));
       await W.A(ch.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify));
-      Ready = true; Status = "Connected";
+      Ready = true; everReady = true; tries = 0; Status = "Connected";
       Log("Connected to the Philips control channel");
       foreach (var c in new[] { Cmd.FeatureMisc1, Cmd.FeatureMisc2, Cmd.EqSupport, Cmd.ApoSupport, Cmd.Fw, Cmd.ChipVendor, Cmd.ChipModel,
                                 Cmd.GameGet, Cmd.EqGet, Cmd.BassGet, Cmd.ApoGet }) await Get(c);
@@ -1379,7 +1385,7 @@ class Dashboard : PaintedForm {
     }
 
     // General
-    var rg = new RectangleF(xl, re.Bottom + gap, wl, Math.Min(bottom - re.Bottom - gap, 338)); Card(g, rg, "General");
+    var rg = new RectangleF(xl, re.Bottom + gap, wl, Math.Min(bottom - re.Bottom - gap, 284)); Card(g, rg, "General");
     y = rg.Y + 52;
     Action<string, string, string, bool, Func<Task>> opt = (id, name, desc, on, click) => {
       Theme.Text(g, name, Theme.F(10, true), Theme.Text1, new RectangleF(rg.X + 18, y, rg.Width - 90, 20));
@@ -1391,7 +1397,6 @@ class Dashboard : PaintedForm {
     opt("st-chime", "Confirmation chime", "Plays when game mode or dynamic bass switches", Settings.Bool("chime", true), () => { Settings.Set("chime", Settings.Bool("chime", true) ? "0" : "1"); Invalidate(); return Done(); });
     opt("st-low", "Low battery alerts", "Notifies when a bud or the case reaches 20% and 10%", Settings.Bool("lowAlert", true), () => { Settings.Set("lowAlert", Settings.Bool("lowAlert", true) ? "0" : "1"); Invalidate(); return Done(); });
     opt("st-follow", "Follow connected earbuds", "Switches to whichever pair connects, preferring your default", Settings.Bool("autoSwitch", true), () => { Settings.Set("autoSwitch", Settings.Bool("autoSwitch", true) ? "0" : "1"); Invalidate(); return Done(); });
-    opt("st-open", "Open dashboard at launch", "Off: start straight in the tray", Settings.Bool("openAtLaunch", true), () => { Settings.Set("openAtLaunch", Settings.Bool("openAtLaunch", true) ? "0" : "1"); Invalidate(); return Done(); });
 
     // Shortcuts
     var rk = new RectangleF(xr, top, wr, Math.Min(bottom - top, 92 + Shortcuts.Ids.Length * 46)); Card(g, rk, "Keyboard shortcuts");
@@ -1601,7 +1606,7 @@ static class Program {
       if (!args.Contains("--tray")) try { using (var e = System.Threading.EventWaitHandle.OpenExisting(OpenEvent)) e.Set(); } catch { }
       return;
     }
-    Application.Run(new TrayApp(!args.Contains("--tray") && Settings.Bool("openAtLaunch", true)));
+    Application.Run(new TrayApp(!args.Contains("--tray")));   // opened by you: dashboard + tray; at Windows startup: tray only
     GC.KeepAlive(mutex);
   }
   // Test helper: renders the dashboard, settings and quick panel off-screen to images (nothing appears on screen).
