@@ -23,7 +23,7 @@ Other Bluetooth earbuds work too, for diagnostics only (connection, Windows batt
   Shortcut changes show a small pill above the taskbar, like Windows' volume popup.
 - **Low-battery alerts** at 20% and 10% for each bud and the case.
 - **Default earbuds** and automatic switching to whichever pair connects.
-- Lives in the tray, starts with Windows (optional), uses ~30 MB while idle.
+- Lives in the tray and starts with Windows (optional). Light on memory: about 2 MB in Task Manager while it sits in the tray, about 30 MB with the dashboard open.
 - Confirmation chime when game mode or dynamic bass switches.
 
 ## Requirements
